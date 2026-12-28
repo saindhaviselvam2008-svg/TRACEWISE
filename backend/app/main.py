@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pathlib import Path
 
-from app.config import SAMPLE_DOCS_DIR, ensure_directories
+from app.config import SAMPLE_DOCS_DIR, ensure_directories, get_allowed_origins
 from app.database import init_db
 from app.routes import documents, shipments
 from app.seed import seed_demo_data
@@ -30,15 +30,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+allowed_origins = get_allowed_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-    ],
-    allow_credentials=True,
+    allow_origins=allowed_origins,
+    allow_credentials="*" not in allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )

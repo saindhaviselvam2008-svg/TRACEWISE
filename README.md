@@ -138,3 +138,36 @@ On first launch, TRACEWISE seeds one clearly labeled **SIMULATED DEMO** shipment
    - `hub_inbound_scan_100.png` → isolates the single leg **Intermediate Hub → Destination Warehouse** (1 leg).
    - `hub_inbound_scan_97.png` → detects a **split shortage** (3 cartons before Hub + 3 cartons after Hub).
 4. Click **Reset Demo Shipment** in the sidebar at any time to restore the initial state.
+
+---
+
+## Cloud Deployment (Render + Vercel)
+
+### 1. Backend on Render (FastAPI)
+
+Option A — **Blueprint (`render.yaml`)**: Push this repo to GitHub, open Render → **New** → **Blueprint**, select the repo, and provide `ALLOWED_ORIGINS` when prompted.
+
+Option B — **Manual Web Service**:
+- **Root Directory:** `backend`
+- **Runtime:** Python 3 (`PYTHON_VERSION=3.11.9`)
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`
+- **Health Check Path:** `/api/health`
+- **Environment Variables:**
+  - `PYTHON_VERSION`: `3.11.9`
+  - `ALLOWED_ORIGINS`: comma-separated allowed frontend URLs (e.g., `https://your-app.vercel.app`). Localhost dev origins remain allowed automatically.
+
+On startup, FastAPI automatically creates `backend/data`, `backend/uploads`, and `backend/sample_uploads`, initializes SQLite (`tracewise.db`), seeds `SHP-2026-100`, and generates sample PNG/PDF documents. *(Note: Render's free tier uses an ephemeral filesystem, so uploaded files and SQLite changes reset on redeploy/restart; attach a persistent disk for durable storage.)*
+
+### 2. Frontend on Vercel (React + Vite)
+
+- **Framework Preset:** Vite
+- **Root Directory:** `frontend`
+- **Build Command:** `npm run build`
+- **Output Directory:** `dist`
+- **SPA Rewrite Config:** Included via `frontend/vercel.json`
+- **Environment Variables:**
+  - `VITE_API_BASE_URL`: your Render backend URL (e.g., `https://tracewise-api.onrender.com`; `/api` is appended automatically if omitted, and unset falls back to `/api` for local dev).
+
+After Vercel deploys, copy the final Vercel production URL into Render's `ALLOWED_ORIGINS` variable and redeploy the backend if needed.
+

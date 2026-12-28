@@ -1,5 +1,6 @@
 """Application configuration and filesystem paths."""
 
+import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -25,6 +26,25 @@ STAGE_PRESETS = {
     "destination": {"label": "Destination Warehouse", "order": 40},
     "pod": {"label": "Proof of Delivery", "order": 50},
 }
+
+
+DEFAULT_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+]
+
+
+def get_allowed_origins() -> list[str]:
+    """Combine default localhost origins with comma-separated ALLOWED_ORIGINS."""
+    origins = list(DEFAULT_ALLOWED_ORIGINS)
+    raw = os.getenv("ALLOWED_ORIGINS", "")
+    for item in raw.split(","):
+        origin = item.strip().rstrip("/")
+        if origin and origin not in origins:
+            origins.append(origin)
+    return origins
 
 
 def ensure_directories() -> None:
