@@ -12,3 +12,7 @@ services:
         value: 3.11.9
       - key: ALLOWED_ORIGINS
         sync: false
+      - key: OCR_INTRA_OP_THREADS
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"

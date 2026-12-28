@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import uuid
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 
 from app.config import ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, SAMPLE_DOCS_DIR, STAGE_PRESETS, UPLOAD_DIR
 from app.database import get_connection
@@ -24,6 +25,7 @@ from app.schemas import (
 from app.services.classifier import classify_evidence
 from app.services.extraction import extract_document
 from app.services.investigation import analyze_shipment
+from app.services.sample_docs import generate_sample_documents
 
 router = APIRouter(prefix="/api", tags=["documents"])
 
@@ -70,7 +72,9 @@ async def upload_and_extract(file: UploadFile = File(...)):
     stored_path = UPLOAD_DIR / stored_name
     stored_path.write_bytes(content)
 
-    extracted = extract_document(stored_path)
+    # Offload synchronous OCR/PDF work to a worker thread so the asyncio event
+    # loop stays responsive for health checks and concurrent API requests.
+    extracted = await run_in_threadpool(extract_document, stored_path)
     preview = classify_evidence(
         document_type=extracted.document_type or "",
         remarks=extracted.remarks,
@@ -101,6 +105,9 @@ def extract_sample_document(sample_name: str):
     """Run the REAL extraction/OCR pipeline on one of the bundled sample files."""
     safe_name = Path(sample_name).name
     sample_path = SAMPLE_DOCS_DIR / safe_name
+    if not sample_path.exists() or not sample_path.is_file():
+        # Self-heal if sample_uploads/ was cleared on an ephemeral filesystem.
+        generate_sample_documents()
     if not sample_path.exists() or not sample_path.is_file():
         raise HTTPException(status_code=404, detail="Sample document not found.")
 

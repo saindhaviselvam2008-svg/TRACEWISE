@@ -1,9 +1,12 @@
 """Generate realistic sample PNG & PDF logistics documents for live OCR demo."""
 
 from pathlib import Path
+import threading
 from PIL import Image, ImageDraw, ImageFont
 
 from app.config import SAMPLE_DOCS_DIR, ensure_directories
+
+_SAMPLE_GEN_LOCK = threading.Lock()
 
 
 def _load_font(size: int, bold: bool = False):
@@ -165,36 +168,37 @@ def generate_sample_documents() -> list[dict]:
     ]
 
     manifest: list[dict] = []
-    for spec in specs:
-        png_path = SAMPLE_DOCS_DIR / spec["filename"]
-        pdf_path = SAMPLE_DOCS_DIR / spec["pdf_filename"] if spec["pdf_filename"] else None
-        if not png_path.exists() or (pdf_path is not None and not pdf_path.exists()):
-            _render_document_image(
-                output_path=png_path,
-                title=spec["title"],
-                subtitle=spec["subtitle"],
-                fields=spec["fields"],
-                remarks=spec["remarks"],
-                footer=spec["footer"],
-                save_pdf_path=pdf_path,
-            )
-        manifest.append(
-            {
-                "file_name": spec["filename"],
-                "label": spec["label"],
-                "scenario": spec["scenario"],
-                "format": "PNG",
-                "download_url": f"/api/samples/{spec['filename']}",
-            }
-        )
-        if spec["pdf_filename"]:
+    with _SAMPLE_GEN_LOCK:
+        for spec in specs:
+            png_path = SAMPLE_DOCS_DIR / spec["filename"]
+            pdf_path = SAMPLE_DOCS_DIR / spec["pdf_filename"] if spec["pdf_filename"] else None
+            if not png_path.exists() or (pdf_path is not None and not pdf_path.exists()):
+                _render_document_image(
+                    output_path=png_path,
+                    title=spec["title"],
+                    subtitle=spec["subtitle"],
+                    fields=spec["fields"],
+                    remarks=spec["remarks"],
+                    footer=spec["footer"],
+                    save_pdf_path=pdf_path,
+                )
             manifest.append(
                 {
-                    "file_name": spec["pdf_filename"],
-                    "label": f"{spec['label']} [PDF]",
-                    "scenario": "Tests scanned PDF rendering + OCR pipeline",
-                    "format": "PDF",
-                    "download_url": f"/api/samples/{spec['pdf_filename']}",
+                    "file_name": spec["filename"],
+                    "label": spec["label"],
+                    "scenario": spec["scenario"],
+                    "format": "PNG",
+                    "download_url": f"/api/samples/{spec['filename']}",
                 }
             )
+            if spec["pdf_filename"]:
+                manifest.append(
+                    {
+                        "file_name": spec["pdf_filename"],
+                        "label": f"{spec['label']} [PDF]",
+                        "scenario": "Tests scanned PDF rendering + OCR pipeline",
+                        "format": "PDF",
+                        "download_url": f"/api/samples/{spec['pdf_filename']}",
+                    }
+                )
     return manifest

@@ -1,6 +1,7 @@
 """TRACEWISE FastAPI application entry point."""
 
 from contextlib import asynccontextmanager
+import threading
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -10,7 +11,7 @@ from app.config import SAMPLE_DOCS_DIR, ensure_directories, get_allowed_origins
 from app.database import init_db
 from app.routes import documents, shipments
 from app.seed import seed_demo_data
-from app.services.extraction import get_ocr_capabilities
+from app.services.extraction import get_ocr_capabilities, warm_ocr_engine
 from app.services.sample_docs import generate_sample_documents
 
 
@@ -20,6 +21,9 @@ async def lifespan(_app: FastAPI):
     init_db()
     seed_demo_data(force_reset=False)
     generate_sample_documents()
+    # Pre-warm OCR model in a background daemon thread so health checks return
+    # immediately while eliminating first-request model-load latency.
+    threading.Thread(target=warm_ocr_engine, daemon=True, name="ocr-prewarm").start()
     yield
 
 
@@ -41,10 +45,22 @@ app.add_middleware(
 
 
 @app.exception_handler(Exception)
-async def unhandled_exception_handler(_request: Request, exc: Exception):
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    # Starlette's ServerErrorMiddleware wraps outside CORSMiddleware, so attach
+    # CORS headers explicitly to prevent browsers from masking 500s as "Failed to fetch".
+    headers: dict[str, str] = {}
+    origin = request.headers.get("origin")
+    if origin:
+        if "*" in allowed_origins:
+            headers["Access-Control-Allow-Origin"] = "*"
+        elif origin in allowed_origins:
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=500,
         content={"detail": f"Internal server error: {exc}"},
+        headers=headers,
     )
 
 
@@ -70,6 +86,8 @@ def list_samples():
 def download_sample(sample_name: str):
     safe_name = Path(sample_name).name
     sample_path = SAMPLE_DOCS_DIR / safe_name
+    if not sample_path.exists() or not sample_path.is_file():
+        generate_sample_documents()
     if not sample_path.exists() or not sample_path.is_file():
         return JSONResponse(status_code=404, content={"detail": "Sample file not found."})
     media = "application/pdf" if sample_path.suffix.lower() == ".pdf" else "image/png"

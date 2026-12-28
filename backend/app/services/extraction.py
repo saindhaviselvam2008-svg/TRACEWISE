@@ -5,17 +5,37 @@ Never invents missing values — unmatched fields are returned as None with
 explicit warnings so users can review and verify extracted content.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
+import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import threading
+import time
 from typing import Optional
 
 from app.config import STAGE_PRESETS
 
-# Lazy-loaded RapidOCR singleton (avoids startup cost until OCR is needed).
+logger = logging.getLogger("tracewise.extraction")
+
+# Thread-safe lazy-loaded RapidOCR singleton (prevents duplicate model loads
+# on concurrent requests, critical on memory-constrained hosts like Render).
 _RAPIDOCR_ENGINE = None
 _RAPIDOCR_INIT_ERROR: Optional[str] = None
+_RAPIDOCR_LOCK = threading.Lock()
+
+# Bounded content-addressed LRU cache so repeated extractions (including the
+# 5 built-in sample documents) return instantly without rerunning ONNX OCR.
+_EXTRACTION_CACHE: OrderedDict[str, "ExtractedDocument"] = OrderedDict()
+_EXTRACTION_CACHE_MAX = 128
+_CACHE_LOCK = threading.Lock()
+
+# Cap longest image side before OCR to bound memory and detection latency on
+# large phone photos without shrinking normal scanned documents (1000x760).
+_MAX_OCR_IMAGE_SIDE = 1280
 
 
 @dataclass
@@ -66,30 +86,127 @@ def get_ocr_capabilities() -> dict:
     }
 
 
+def _build_rapidocr_kwargs() -> dict:
+    """Build optional RapidOCR kwargs from environment variables.
+
+    On low-CPU shared containers (e.g. Render free tier), setting
+    OCR_INTRA_OP_THREADS=1 prevents ONNX Runtime from spawning dozens of
+    contending threads across host cores.
+    """
+    kwargs: dict = {}
+    intra_raw = os.getenv("OCR_INTRA_OP_THREADS", "").strip()
+    if intra_raw:
+        try:
+            intra_val = int(intra_raw)
+            if intra_val > 0:
+                kwargs["intra_op_num_threads"] = intra_val
+                kwargs["inter_op_num_threads"] = 1
+        except ValueError:
+            logger.warning("Invalid OCR_INTRA_OP_THREADS=%r; using RapidOCR default.", intra_raw)
+    return kwargs
+
+
 def _get_rapidocr():
     global _RAPIDOCR_ENGINE, _RAPIDOCR_INIT_ERROR
     if _RAPIDOCR_ENGINE is not None:
         return _RAPIDOCR_ENGINE
     if _RAPIDOCR_INIT_ERROR is not None:
         return None
+    with _RAPIDOCR_LOCK:
+        if _RAPIDOCR_ENGINE is not None:
+            return _RAPIDOCR_ENGINE
+        if _RAPIDOCR_INIT_ERROR is not None:
+            return None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            t0 = time.perf_counter()
+            kwargs = _build_rapidocr_kwargs()
+            _RAPIDOCR_ENGINE = RapidOCR(**kwargs)
+            logger.info("Initialized RapidOCR in %.2fs (kwargs=%s)", time.perf_counter() - t0, kwargs)
+            return _RAPIDOCR_ENGINE
+        except Exception as exc:
+            _RAPIDOCR_INIT_ERROR = str(exc)
+            logger.exception("Failed to initialize RapidOCR: %s", exc)
+            return None
+
+
+def warm_ocr_engine() -> None:
+    """Optionally pre-initialize RapidOCR in a background thread after startup."""
+    if os.getenv("OCR_PREWARM", "1").strip() == "0":
+        return
+    _get_rapidocr()
+
+
+def _copy_extracted(doc: ExtractedDocument) -> ExtractedDocument:
+    return ExtractedDocument(
+        extraction_method=doc.extraction_method,
+        raw_text=doc.raw_text,
+        ocr_confidence=doc.ocr_confidence,
+        shipment_id=doc.shipment_id,
+        document_type=doc.document_type,
+        quantity=doc.quantity,
+        stage_key=doc.stage_key,
+        stage_label=doc.stage_label,
+        document_date=doc.document_date,
+        remarks=doc.remarks,
+        warnings=list(doc.warnings),
+    )
+
+
+def _compute_cache_key(file_path: Path) -> Optional[str]:
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        _RAPIDOCR_ENGINE = RapidOCR()
-        return _RAPIDOCR_ENGINE
-    except Exception as exc:
-        _RAPIDOCR_INIT_ERROR = str(exc)
+        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        return f"{file_path.suffix.lower()}:{digest}"
+    except Exception:
         return None
 
 
-def _run_ocr_on_image_path(image_path: Path) -> tuple[str, Optional[float], str, list[str]]:
-    """Run OCR on an image file. Returns (text, confidence, method, warnings)."""
+def _cache_get(key: Optional[str]) -> Optional[ExtractedDocument]:
+    if not key:
+        return None
+    with _CACHE_LOCK:
+        hit = _EXTRACTION_CACHE.get(key)
+        if hit is None:
+            return None
+        _EXTRACTION_CACHE.move_to_end(key)
+        return _copy_extracted(hit)
+
+
+def _cache_set(key: Optional[str], doc: ExtractedDocument) -> None:
+    # Do not cache transient engine-unavailable results.
+    if not key or doc.extraction_method == "unavailable":
+        return
+    with _CACHE_LOCK:
+        _EXTRACTION_CACHE[key] = _copy_extracted(doc)
+        _EXTRACTION_CACHE.move_to_end(key)
+        while len(_EXTRACTION_CACHE) > _EXTRACTION_CACHE_MAX:
+            _EXTRACTION_CACHE.popitem(last=False)
+
+
+def _prepare_pil_image(pil_img):
+    """Apply EXIF orientation, convert to RGB, and cap oversized dimensions."""
+    from PIL import Image, ImageOps
+    import numpy as np
+
+    img = ImageOps.exif_transpose(pil_img).convert("RGB")
+    w, h = img.size
+    longest = max(w, h)
+    if longest > _MAX_OCR_IMAGE_SIDE:
+        scale = _MAX_OCR_IMAGE_SIDE / float(longest)
+        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        img = img.resize(new_size, Image.Resampling.LANCZOS)
+    return np.asarray(img)
+
+
+def _run_ocr_on_input(image_input, fallback_image_path: Optional[Path] = None) -> tuple[str, Optional[float], str, list[str]]:
+    """Run OCR on a numpy RGB array or image path."""
     warnings: list[str] = []
 
     # Primary: RapidOCR (pure Python + ONNX Runtime, bundled models).
     engine = _get_rapidocr()
     if engine is not None:
         try:
-            result, _elapse = engine(str(image_path))
+            result, _elapse = engine(image_input)
             if not result:
                 return "", None, "rapidocr", ["OCR ran successfully but detected no readable text in the image."]
             lines: list[str] = []
@@ -116,8 +233,11 @@ def _run_ocr_on_image_path(image_path: Path) -> tuple[str, Optional[float], str,
         try:
             import pytesseract
             from PIL import Image
-            with Image.open(image_path) as img:
-                text = pytesseract.image_to_string(img).strip()
+            if fallback_image_path is not None:
+                with Image.open(fallback_image_path) as img:
+                    text = pytesseract.image_to_string(img).strip()
+            else:
+                text = pytesseract.image_to_string(Image.fromarray(image_input)).strip()
             if not text:
                 warnings.append("Tesseract OCR ran but detected no readable text.")
             return text, None, "pytesseract", warnings
@@ -130,8 +250,19 @@ def _run_ocr_on_image_path(image_path: Path) -> tuple[str, Optional[float], str,
     return "", None, "unavailable", warnings
 
 
+def _run_ocr_on_image_path(image_path: Path) -> tuple[str, Optional[float], str, list[str]]:
+    """Preprocess an image (EXIF + safe max-side cap) and run OCR in memory."""
+    try:
+        from PIL import Image
+        with Image.open(image_path) as img:
+            arr = _prepare_pil_image(img)
+        return _run_ocr_on_input(arr, fallback_image_path=image_path)
+    except Exception:
+        return _run_ocr_on_input(str(image_path), fallback_image_path=image_path)
+
+
 def _extract_from_pdf(pdf_path: Path) -> tuple[str, Optional[float], str, list[str]]:
-    """Extract embedded text from PDF; fall back to rendering pages + OCR for scanned PDFs."""
+    """Extract embedded text from PDF; fall back to in-memory page rendering + OCR."""
     warnings: list[str] = []
     embedded_text = ""
 
@@ -150,10 +281,10 @@ def _extract_from_pdf(pdf_path: Path) -> tuple[str, Optional[float], str, list[s
     if len(embedded_text) >= 20:
         return embedded_text, None, "pdf_text", warnings
 
-    # Scanned/image-only PDF: render pages with pypdfium2 and run OCR.
+    # Scanned/image-only PDF: render pages directly to numpy arrays (no temp PNG disk I/O).
+    pdf = None
     try:
         import pypdfium2 as pdfium
-        import tempfile
 
         pdf = pdfium.PdfDocument(str(pdf_path))
         max_pages = min(len(pdf), 5)
@@ -163,26 +294,36 @@ def _extract_from_pdf(pdf_path: Path) -> tuple[str, Optional[float], str, list[s
         all_lines: list[str] = []
         confs: list[float] = []
         method = "unavailable"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            for idx in range(max_pages):
-                page = pdf[idx]
-                bitmap = page.render(scale=1.5)
-                pil_img = bitmap.to_pil()
-                page_img_path = Path(tmp_dir) / f"page_{idx + 1}.png"
-                pil_img.save(page_img_path)
-                page_text, page_conf, page_method, page_warns = _run_ocr_on_image_path(page_img_path)
-                method = page_method
-                warnings.extend(page_warns)
-                if page_text:
-                    all_lines.append(page_text)
-                if page_conf is not None:
-                    confs.append(page_conf)
+        for idx in range(max_pages):
+            page = pdf[idx]
+            bitmap = page.render(scale=1.0)
+            arr = _prepare_pil_image(bitmap.to_pil())
+            page_text, page_conf, page_method, page_warns = _run_ocr_on_input(arr)
+
+            # Retry once at higher resolution only if scale=1.0 found very little text.
+            if page_method == "rapidocr" and len(page_text.strip()) < 20:
+                bitmap_hi = page.render(scale=1.5)
+                arr_hi = _prepare_pil_image(bitmap_hi.to_pil())
+                page_text, page_conf, page_method, page_warns = _run_ocr_on_input(arr_hi)
+
+            method = page_method
+            warnings.extend(page_warns)
+            if page_text:
+                all_lines.append(page_text)
+            if page_conf is not None:
+                confs.append(page_conf)
 
         avg_conf = round(sum(confs) / len(confs), 3) if confs else None
         return "\n\n".join(all_lines).strip(), avg_conf, method, warnings
     except Exception as exc:
         warnings.append(f"Unable to render scanned PDF pages for OCR: {exc}")
         return embedded_text, None, "pdf_text" if embedded_text else "unavailable", warnings
+    finally:
+        if pdf is not None:
+            try:
+                pdf.close()
+            except Exception:
+                pass
 
 
 # --- Conservative regex field parsing (never invents missing values) ---
@@ -362,23 +503,35 @@ def parse_fields_from_text(raw_text: str) -> dict:
 
 
 def extract_document(file_path: Path) -> ExtractedDocument:
-    """Run extraction (PDF text or OCR) and conservative regex field parsing."""
+    """Run extraction (PDF text or OCR) and conservative regex field parsing.
+
+    Uses a content-addressed SHA-256 LRU cache so identical files and built-in
+    sample documents are never needlessly OCR'd multiple times.
+    """
     ext = file_path.suffix.lower()
-    if ext == ".pdf":
-        raw_text, conf, method, extract_warnings = _extract_from_pdf(file_path)
-    elif ext in {".jpg", ".jpeg", ".png"}:
-        raw_text, conf, method, extract_warnings = _run_ocr_on_image_path(file_path)
-    else:
+    if ext not in {".pdf", ".jpg", ".jpeg", ".png"}:
         return ExtractedDocument(
             extraction_method="unavailable",
             raw_text="",
             warnings=[f"Unsupported file type: {ext}"],
         )
 
+    cache_key = _compute_cache_key(file_path)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        logger.info("[extract] file=%s method=%s cache_hit=True", file_path.name, cached.extraction_method)
+        return cached
+
+    t0 = time.perf_counter()
+    if ext == ".pdf":
+        raw_text, conf, method, extract_warnings = _extract_from_pdf(file_path)
+    else:
+        raw_text, conf, method, extract_warnings = _run_ocr_on_image_path(file_path)
+
     parsed = parse_fields_from_text(raw_text)
     all_warnings = extract_warnings + parsed["warnings"]
 
-    return ExtractedDocument(
+    result = ExtractedDocument(
         extraction_method=method,
         raw_text=raw_text,
         ocr_confidence=conf,
@@ -391,3 +544,11 @@ def extract_document(file_path: Path) -> ExtractedDocument:
         remarks=parsed["remarks"],
         warnings=all_warnings,
     )
+    _cache_set(cache_key, result)
+    logger.info(
+        "[extract] file=%s method=%s cache_hit=False elapsed=%.2fs",
+        file_path.name,
+        method,
+        time.perf_counter() - t0,
+    )
+    return result
