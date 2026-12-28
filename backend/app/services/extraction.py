@@ -27,6 +27,9 @@ _RAPIDOCR_ENGINE = None
 _RAPIDOCR_INIT_ERROR: Optional[str] = None
 _RAPIDOCR_LOCK = threading.Lock()
 
+# Allow only one OCR inference at a time to reduce peak memory usage.
+_RAPIDOCR_INFERENCE_LOCK = threading.Lock()
+
 # Bounded content-addressed LRU cache so repeated extractions (including the
 # 5 built-in sample documents) return instantly without rerunning ONNX OCR.
 _EXTRACTION_CACHE: OrderedDict[str, "ExtractedDocument"] = OrderedDict()
@@ -206,7 +209,8 @@ def _run_ocr_on_input(image_input, fallback_image_path: Optional[Path] = None) -
     engine = _get_rapidocr()
     if engine is not None:
         try:
-            result, _elapse = engine(image_input)
+            with _RAPIDOCR_INFERENCE_LOCK:
+                result, _elapse = engine(image_input)
             if not result:
                 return "", None, "rapidocr", ["OCR ran successfully but detected no readable text in the image."]
             lines: list[str] = []

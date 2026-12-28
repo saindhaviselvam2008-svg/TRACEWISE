@@ -1,7 +1,6 @@
 """TRACEWISE FastAPI application entry point."""
 
 from contextlib import asynccontextmanager
-import threading
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -11,7 +10,7 @@ from app.config import SAMPLE_DOCS_DIR, ensure_directories, get_allowed_origins
 from app.database import init_db
 from app.routes import documents, shipments
 from app.seed import seed_demo_data
-from app.services.extraction import get_ocr_capabilities, warm_ocr_engine
+from app.services.extraction import get_ocr_capabilities
 from app.services.sample_docs import generate_sample_documents
 
 
@@ -23,7 +22,6 @@ async def lifespan(_app: FastAPI):
     generate_sample_documents()
     # Pre-warm OCR model in a background daemon thread so health checks return
     # immediately while eliminating first-request model-load latency.
-    threading.Thread(target=warm_ocr_engine, daemon=True, name="ocr-prewarm").start()
     yield
 
 
